@@ -1,15 +1,18 @@
-// Copyright 2025 - Nym Technologies SA <contact@nymtech.net>
+// Copyright 2026 - Nym Technologies SA <contact@nymtech.net>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{LpHandlerState, LpReceiverIndex, TimestampedState};
+use crate::node::lp::cleanup::TimestampedState;
 use crate::node::lp::error::LpHandlerError;
+use crate::node::lp::state::SharedLpControlState;
 use dashmap::mapref::one::RefMut;
-use nym_lp::packet::{EncryptedLpPacket, ForwardPacketData};
-use nym_lp::state_machine::{LpAction, LpData, LpDataKind, LpInput};
+use nym_lp::packet::message::LpMessageType;
+use nym_lp::packet::{EncryptedLpPacket, ForwardPacketData, LpMessage};
+use nym_lp::peer_config::LpReceiverIndex;
+use nym_lp::session::{LpAction, LpInput};
 use nym_lp::transport::LpHandshakeChannel;
 use nym_lp::transport::traits::LpTransportChannel;
-use nym_lp::{LpSession, LpStateMachine, packet::message::ExpectedResponseSize};
-use nym_metrics::{add_histogram_obs, inc};
+use nym_lp::{LpTransportSession, packet::message::ExpectedResponseSize};
+use nym_metrics::{add_histogram_obs, inc, inc_by};
 use nym_registration_common::{LpRegistrationRequest, RegistrationStatus};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -75,7 +78,7 @@ impl ConnectionStats {
 pub struct LpConnectionHandler<S = TcpStream> {
     stream: S,
     remote_addr: SocketAddr,
-    state: LpHandlerState,
+    state: SharedLpControlState,
     stats: ConnectionStats,
 
     // /// Flag indicating whether this is a connection from an entry gateway serving as a proxy
@@ -99,7 +102,7 @@ where
         stream: S,
         // forwarded_connection: bool,
         remote_addr: SocketAddr,
-        state: LpHandlerState,
+        state: SharedLpControlState,
     ) -> Self {
         Self {
             stream,
@@ -116,9 +119,11 @@ where
     /// It is vital it's never held across await points or this might lead to a deadlock.
     fn state_entry_mut(
         &self,
-    ) -> Result<RefMut<'_, LpReceiverIndex, TimestampedState<LpStateMachine>>, LpHandlerError> {
+    ) -> Result<RefMut<'_, LpReceiverIndex, TimestampedState<LpTransportSession>>, LpHandlerError>
+    {
         let receiver_index = self.bound_receiver_index()?;
         self.state
+            .shared
             .session_states
             .get_mut(&receiver_index)
             .ok_or_else(|| LpHandlerError::MissingLpSession { receiver_index })
@@ -143,12 +148,12 @@ where
 
         // 1. complete KKT/PSQ handshake before doing anything else.
         // bail if it takes too long
-        let timeout = self.state.lp_config.debug.handshake_ttl;
+        let timeout = self.state.shared.lp_config.debug.handshake_ttl;
         let local_peer = self.state.local_lp_peer.clone();
         let stream = &mut self.stream;
 
         let session = match tokio::time::timeout(timeout, async move {
-            LpSession::psq_handshake_responder(stream, local_peer)
+            LpTransportSession::psq_handshake_responder(stream, local_peer)
                 .complete_handshake()
                 .await
         })
@@ -175,10 +180,10 @@ where
         let receiver_idx = session.receiver_index();
 
         // 2. insert the state machine into the shared state
-        let state_machine = LpStateMachine::new(session);
         self.state
+            .shared
             .session_states
-            .insert(receiver_idx, TimestampedState::new(state_machine));
+            .insert(receiver_idx, TimestampedState::new(session));
         self.bound_receiver_idx = Some(receiver_idx);
 
         // 3. handle any new incoming packet
@@ -272,27 +277,17 @@ where
         );
 
         // Process packet through state machine
-        let action = state_machine
-            .process_input(LpInput::ReceivePacket(encrypted_packet))
-            .ok_or(LpHandlerError::UnexpectedStateMachineHalt)??;
+        let action = state_machine.process_input(LpInput::ReceivePacket(encrypted_packet))?;
 
         drop(state_entry);
 
         match action {
             LpAction::SendPacket(response_packet) => {
-                self.send_serialised_packet(&response_packet).await?;
-                Ok(())
+                self.send_serialised_packet(&response_packet).await
             }
             LpAction::DeliverData(data) => {
                 // Decrypted application data - process as registration/forwarding
                 self.handle_decrypted_payload(receiver_index, data).await
-            }
-            other @ LpAction::ConnectionClosed => {
-                warn!(
-                    "Unexpected action in transport from {}: {other:?}",
-                    self.remote_addr
-                );
-                Err(LpHandlerError::UnexpectedStateMachineAction { action: other })
             }
         }
     }
@@ -301,13 +296,14 @@ where
     async fn handle_decrypted_payload(
         &mut self,
         receiver_idx: LpReceiverIndex,
-        decrypted_data: LpData,
+        decrypted_data: LpMessage,
     ) -> Result<(), LpHandlerError> {
         let remote = self.remote_addr;
 
+        let header = decrypted_data.header;
         let bytes = decrypted_data.content;
-        match decrypted_data.kind {
-            LpDataKind::Registration => {
+        match header.kind {
+            LpMessageType::Registration => {
                 let request = LpRegistrationRequest::try_deserialise(&bytes)
                     .map_err(|source| LpHandlerError::MalformedRegistrationRequest { source })?;
 
@@ -319,13 +315,13 @@ where
                 self.handle_registration_request(receiver_idx, request)
                     .await
             }
-            LpDataKind::Forward => {
+            LpMessageType::Forward => {
                 let forward_data = ForwardPacketData::decode(&bytes)?;
 
                 self.handle_forwarding_request(receiver_idx, forward_data)
                     .await
             }
-            typ @ LpDataKind::Opaque => {
+            typ @ LpMessageType::Opaque => {
                 // Neither registration nor forwarding - unknown payload type
                 warn!(
                     "Unknown transport payload type from {remote} (receiver_idx={receiver_idx}). dropping {} bytes",
@@ -341,19 +337,17 @@ where
     async fn send_response_packet(
         &mut self,
         serialised_response: Vec<u8>,
-        response_kind: LpDataKind,
+        response_kind: LpMessageType,
     ) -> Result<(), LpHandlerError> {
         let mut state_entry = self.state_entry_mut()?;
 
         // Access session via state machine for subsession support
         let state_machine = &mut state_entry.value_mut().state;
 
-        let wrapped_lp_data = LpData::new(response_kind, serialised_response);
+        let wrapped_lp_data = LpMessage::new(response_kind, serialised_response);
 
         // Process packet through state machine
-        let action = state_machine
-            .process_input(LpInput::SendData(wrapped_lp_data))
-            .ok_or(LpHandlerError::UnexpectedStateMachineHalt)??;
+        let action = state_machine.process_input(LpInput::SendData(wrapped_lp_data))?;
 
         let packet = match action {
             LpAction::SendPacket(packet) => packet,
@@ -378,7 +372,7 @@ where
             .serialise()
             .map_err(|source| LpHandlerError::MalformedRegistrationRequest { source })?;
 
-        self.send_response_packet(response_bytes, LpDataKind::Registration)
+        self.send_response_packet(response_bytes, LpMessageType::Registration)
             .await?;
 
         match response.status {
@@ -415,7 +409,7 @@ where
         // Forward the packet to the target gateway and retrieve its response
         let response_bytes = self.handle_forward_packet(forward_data).await?;
 
-        self.send_response_packet(response_bytes, LpDataKind::Forward)
+        self.send_response_packet(response_bytes, LpMessageType::Forward)
             .await?;
 
         debug!(
@@ -631,8 +625,6 @@ where
 
     /// Emit connection lifecycle metrics
     fn emit_lifecycle_metrics(&self, graceful: bool) {
-        use nym_metrics::inc_by;
-
         // Track connection duration
         let duration = self.stats.start_time.elapsed().as_secs_f64();
         add_histogram_obs!(
@@ -663,8 +655,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LpConfig;
     use crate::config::lp::LpDebug;
-    use crate::node::lp::LpConfig;
+    use crate::node::lp::state::SharedLpState;
     use nym_lp::peer::{KEMKeys, LpLocalPeer, generate_keypair_mceliece, generate_keypair_mlkem};
     use nym_lp::{Ciphersuite, SessionManager, sessions_for_tests};
     use nym_test_utils::helpers::{deterministic_rng, deterministic_rng_09};
@@ -672,7 +665,7 @@ mod tests {
     // ==================== Test Helpers ====================
 
     /// Create a minimal test state for handler tests
-    async fn create_minimal_test_state() -> LpHandlerState {
+    async fn create_minimal_test_state() -> SharedLpControlState {
         use nym_crypto::asymmetric::ed25519;
 
         let mut rng = deterministic_rng();
@@ -688,9 +681,6 @@ mod tests {
             lp_config.debug.max_concurrent_forwards,
         ));
 
-        // Create mix forwarding channel (unused in tests but required by struct)
-        let (mix_sender, _mix_receiver) = nym_mixnet_client::forwarder::mix_forwarding_channels();
-
         let id_keys = Arc::new(ed25519::KeyPair::new(&mut rng));
         let x_keys = Arc::new(id_keys.to_x25519().try_into().unwrap());
 
@@ -700,14 +690,15 @@ mod tests {
         );
         let lp_peer = LpLocalPeer::new(Ciphersuite::default(), x_keys).with_kem_keys(kem_keys);
 
-        LpHandlerState {
-            lp_config,
+        SharedLpControlState {
             local_lp_peer: lp_peer,
-            metrics: nym_node_metrics::NymNodeMetrics::default(),
-            outbound_mix_sender: mix_sender,
-            session_states: Arc::new(dashmap::DashMap::new()),
             peer_registrator: None,
             forward_semaphore,
+            shared: SharedLpState {
+                lp_config,
+                metrics: nym_node_metrics::NymNodeMetrics::default(),
+                session_states: Arc::new(dashmap::DashMap::new()),
+            },
         }
     }
 
@@ -722,8 +713,8 @@ mod tests {
         let (init, resp) = sessions_for_tests();
         let mut init_sm = SessionManager::new();
         let mut resp_sm = SessionManager::new();
-        resp_sm.create_session_state_machine(resp).unwrap();
-        let id = init_sm.create_session_state_machine(init).unwrap();
+        resp_sm.insert_session(resp).unwrap();
+        let id = init_sm.insert_session(init).unwrap();
 
         // Bind to localhost
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -738,8 +729,7 @@ mod tests {
             let packet = handler.receive_raw_packet().await?;
             let header = packet.outer_header();
             assert_eq!(packet.outer_header().receiver_idx, id);
-            let Some(LpAction::DeliverData(data)) = resp_sm.receive_packet(id, packet).unwrap()
-            else {
+            let LpAction::DeliverData(data) = resp_sm.receive_packet(id, packet)? else {
                 panic!("illegal state")
             };
             Ok::<_, LpHandlerError>((header, data))
@@ -750,7 +740,7 @@ mod tests {
 
         // Send a valid packet from client side
         let LpAction::SendPacket(packet) = init_sm
-            .send_data(id, LpData::new_opaque(b"foomp".to_vec()))
+            .send_data(id, LpMessage::new_opaque(b"foomp".to_vec()))
             .unwrap()
         else {
             panic!("illegal state")
@@ -779,14 +769,14 @@ mod tests {
         let (init, resp) = sessions_for_tests();
         let mut init_sm = SessionManager::new();
         let mut resp_sm = SessionManager::new();
-        resp_sm.create_session_state_machine(resp).unwrap();
-        let id = init_sm.create_session_state_machine(init).unwrap();
+        resp_sm.insert_session(resp).unwrap();
+        let id = init_sm.insert_session(init).unwrap();
 
         let server_task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             let LpAction::SendPacket(packet) = resp_sm
-                .send_data(id, LpData::new_opaque(b"foomp".to_vec()))
+                .send_data(id, LpMessage::new_opaque(b"foomp".to_vec()))
                 .unwrap()
             else {
                 panic!("illegal state")
@@ -809,8 +799,7 @@ mod tests {
             .await
             .unwrap();
         let header = received.outer_header();
-        let Some(LpAction::DeliverData(data)) = init_sm.receive_packet(id, received).unwrap()
-        else {
+        let LpAction::DeliverData(data) = init_sm.receive_packet(id, received).unwrap() else {
             panic!("illegal state")
         };
 
